@@ -1,8 +1,8 @@
 [package]
-name = "app"
-version = "1.1.0"
-description = "DeepSeek Monitor Windows desktop app"
-authors = ["you"]
+name = "token-monitor"
+version = "3.0.0"
+description = "Token Monitor Windows desktop app"
+authors = ["Token Monitor contributors"]
 license = "MIT"
 repository = ""
 edition = "2021"
@@ -25,3 +25,5 @@ tauri = { version = "2.11.2", features = ["tray-icon"] }
 tauri-plugin-log = "2"
 tauri-plugin-single-instance = "2"
 reqwest = { version = "0.12", features = ["json"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["clock"] }

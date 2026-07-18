@@ -1,2 +1,5 @@
 . "$PSScriptRoot\env.ps1"
-npm run build
+node .\node_modules\typescript\bin\tsc
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+node .\node_modules\vite\bin\vite.js build
+exit $LASTEXITCODE

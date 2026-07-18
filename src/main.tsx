@@ -1,14 +1,12 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import {
   BarChart3,
   Brain,
   CalendarDays,
   CheckCircle2,
-  Clipboard,
   CreditCard,
   Info,
   KeyRound,
@@ -24,10 +22,17 @@ import "./styles.css";
 
 type ViewName = "dashboard" | "settings" | "detail";
 type ModelName = "flash" | "pro";
+type ProviderConfig = {
+  id: string;
+  name: string;
+  baseUrl: string;
+  userId: string;
+  tokenConfigured: boolean;
+};
 type AppConfig = {
-  apiKeyConfigured: boolean;
-  apiKeyPreview: string | null;
-  usageTokenConfigured: boolean;
+  providers: ProviderConfig[];
+  selectedProviderId: string;
+  adminKeyConfigured: boolean;
   refreshIntervalSeconds: number;
   autoRefreshEnabled: boolean;
   autostart: boolean;
@@ -62,6 +67,9 @@ type UsageDay = {
   proCacheHit: number;
   proCacheMiss: number;
   proResponse: number;
+  otherCacheHit: number;
+  otherCacheMiss: number;
+  otherResponse: number;
   totalTokens: number;
   totalCost: number;
 };
@@ -78,7 +86,7 @@ const fmtTokensShort = (n: number) => {
   if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
   return String(Math.round(n));
 };
-const fmtMoney = (n: number) => "¥" + n.toFixed(2);
+const fmtMoney = (n: number) => "$" + n.toFixed(2);
 const mmdd = (date: string) => {
   const parts = date.split("-");
   return parts.length === 3 ? `${Number(parts[1])}/${Number(parts[2])}` : date;
@@ -110,43 +118,22 @@ const recentUsageDays = (days: UsageDay[], count = 7): UsageDay[] => {
         proCacheHit: 0,
         proCacheMiss: 0,
         proResponse: 0,
+        otherCacheHit: 0,
+        otherCacheMiss: 0,
+        otherResponse: 0,
         totalTokens: 0,
         totalCost: 0,
       }
     );
   });
 };
-const previousMonth = (date: Date) => {
-  const previous = new Date(date.getFullYear(), date.getMonth() - 1, 1);
-  return { month: previous.getMonth() + 1, year: previous.getFullYear() };
-};
-const fetchMonthUsage = (month: number, year: number) => {
-  return invoke<UsageResult>("fetch_usage", { month, year });
-};
-const fetchCurrentUsage = async () => {
-  const now = new Date();
-  const current = await fetchMonthUsage(now.getMonth() + 1, now.getFullYear());
-  const needsPreviousMonth = addDays(now, -6).getMonth() !== now.getMonth();
-  if (!needsPreviousMonth) {
-    return current;
-  }
-  try {
-    const previous = previousMonth(now);
-    const previousUsage = await fetchMonthUsage(previous.month, previous.year);
-    return {
-      ...current,
-      days: [...previousUsage.days, ...current.days],
-    };
-  } catch {
-    return current;
-  }
-};
+const fetchCurrentUsage = () => invoke<UsageResult>("fetch_usage");
 
 const refreshOptions = [
+  { label: "10 秒", value: 10 },
+  { label: "15 秒", value: 15 },
   { label: "1 分钟", value: 60 },
-  { label: "5 分钟", value: 300 },
-  { label: "30 分钟", value: 1800 },
-  { label: "1 小时", value: 3600 },
+  { label: "3 分钟", value: 180 },
 ];
 
 function App() {
@@ -162,6 +149,7 @@ function App() {
   const [usageError, setUsageError] = React.useState("");
   const [refreshIntervalSeconds, setRefreshIntervalSeconds] = React.useState(60);
   const [autoRefreshEnabled, setAutoRefreshEnabled] = React.useState(false);
+  const [config, setConfig] = React.useState<AppConfig | null>(null);
 
   const loadBalance = React.useCallback(() => {
     setBalanceState("loading");
@@ -205,6 +193,7 @@ function App() {
   React.useEffect(() => {
     void invoke<AppConfig>("get_app_config")
       .then((config) => {
+        setConfig(config);
         setRefreshIntervalSeconds(config.refreshIntervalSeconds || 60);
         setAutoRefreshEnabled(config.autoRefreshEnabled);
       })
@@ -238,6 +227,13 @@ function App() {
           usage={usage}
           usageState={usageState}
           usageError={usageError}
+          config={config}
+          onProviderChange={(providerId) => {
+            void invoke<AppConfig>("select_provider", { providerId }).then((next) => {
+              setConfig(next);
+              refreshAll();
+            });
+          }}
           onRefresh={refreshAll}
           onClose={hideWindow}
           onSettings={() => setView("settings")}
@@ -249,19 +245,14 @@ function App() {
       )}
       {view === "settings" && (
         <SettingsPanel
-          onUsageLoaded={(nextUsage) => {
-            setUsage(nextUsage);
-            setUsageState("ok");
-            setUsageError("");
-          }}
-          onUsageCleared={() => {
-            setUsage(null);
-            setUsageState("nokey");
-            setUsageError("未配置用量 Token");
-          }}
+          config={config}
+          onConfigChanged={setConfig}
           onRefreshIntervalChanged={setRefreshIntervalSeconds}
           onAutoRefreshChanged={setAutoRefreshEnabled}
-          onBack={() => setView("dashboard")}
+          onBack={() => {
+            setView("dashboard");
+            refreshAll();
+          }}
         />
       )}
       {view === "detail" && (
@@ -274,7 +265,7 @@ function App() {
 function BrandIcon({ size = 32 }: { size?: number }) {
   return (
     <div className="brand-icon" style={{ width: size, height: size }}>
-      <img src="/assets/deepseek-color.png" alt="DeepSeek" />
+      <img src="/assets/token-monitor.svg" alt="Token Monitor" />
     </div>
   );
 }
@@ -286,6 +277,8 @@ function DashboardPanel({
   usage,
   usageState,
   usageError,
+  config,
+  onProviderChange,
   onRefresh,
   onClose,
   onSettings,
@@ -297,13 +290,15 @@ function DashboardPanel({
   usage: UsageResult | null;
   usageState: BalanceState;
   usageError: string;
+  config: AppConfig | null;
+  onProviderChange: (providerId: string) => void;
   onRefresh: () => void;
   onClose: () => void;
   onSettings: () => void;
   onDetail: (model: ModelName) => void;
 }) {
   const [theme, setTheme] = React.useState<string>(
-    () => localStorage.getItem("ui-theme") || "dark",
+    () => localStorage.getItem("ui-theme") || "light",
   );
   const toggleTheme = () => {
     const next = theme === "dark" ? "light" : "dark";
@@ -323,7 +318,7 @@ function DashboardPanel({
       <header className="panel-header" data-tauri-drag-region>
         <div className="title-lockup" data-tauri-drag-region>
           <BrandIcon size={36} />
-          <h1>DeepSeek Monitor</h1>
+          <h1>Token Monitor</h1>
         </div>
         <div className="header-actions">
           <button aria-label="刷新" onClick={onRefresh}>
@@ -354,6 +349,8 @@ function DashboardPanel({
         error={balanceError}
         todayCost={todayCost}
         monthCost={monthCost}
+        config={config}
+        onProviderChange={onProviderChange}
       />
 
       <div className="usage-stack">
@@ -384,12 +381,16 @@ function BalanceCard({
   error,
   todayCost,
   monthCost,
+  config,
+  onProviderChange,
 }: {
   balance: BalanceData | null;
   state: BalanceState;
   error: string;
   todayCost: number | null;
   monthCost: number | null;
+  config: AppConfig | null;
+  onProviderChange: (providerId: string) => void;
 }) {
   const symbol = balance?.currency === "USD" ? "$" : "¥";
   const amount =
@@ -406,10 +407,18 @@ function BalanceCard({
   return (
     <article className="card balance-card">
       <div className="card-title-row">
-        <div className="caption-with-icon">
+        <label className="provider-picker">
           <CreditCard size={15} />
-          <span>账户余额</span>
-        </div>
+          <select
+            aria-label="当前中转"
+            value={config?.selectedProviderId ?? ""}
+            onChange={(event) => onProviderChange(event.target.value)}
+          >
+            {(config?.providers ?? []).map((provider) => (
+              <option key={provider.id} value={provider.id}>{provider.name}</option>
+            ))}
+          </select>
+        </label>
         <div className={`status-pill ${statusOff ? "off" : ""}`}>
           <span />
           {statusText}
@@ -451,7 +460,7 @@ function UsageRow({
   onClick: () => void;
 }) {
   const isFlash = modelKey === "flash";
-  const name = isFlash ? "V4 Flash" : "V4 Pro";
+  const name = data?.name ?? (isFlash ? "暂无模型" : "暂无模型");
   const tokensText = data
     ? `${fmtInt(data.totalTokens)} Tokens`
     : state === "loading"
@@ -461,8 +470,8 @@ function UsageRow({
         : state === "error"
           ? "用量不可用"
           : "—";
-  const cost = data ? fmtMoney(data.cost) : "—";
-  const ratio = data && data.cost > 0 ? `${fmtTokensShort(data.totalTokens / data.cost)} T/¥` : "—";
+  const requestText = data ? `${fmtInt(data.requestCount)} 次` : "—";
+  const ratio = data && data.requestCount > 0 ? `${fmtTokensShort(data.totalTokens / data.requestCount)} T/次` : "—";
   const width = data ? `${Math.max(2, (data.totalTokens / maxTokens) * 100)}%` : "0%";
 
   return (
@@ -486,7 +495,7 @@ function UsageRow({
         )}
       </div>
       <div className="usage-price">
-        <strong>{cost}</strong>
+        <strong>{requestText}</strong>
         <span>{ratio}</span>
       </div>
     </button>
@@ -507,9 +516,9 @@ function UsageChart({
   const days = recentUsageDays(usage?.days ?? []);
   const points = days.map((day) => {
     // Flash 与 Pro 合并，不分模型
-    const hit = day.flashCacheHit + day.proCacheHit;
-    const miss = day.flashCacheMiss + day.proCacheMiss;
-    const response = day.flashResponse + day.proResponse;
+    const hit = day.flashCacheHit + day.proCacheHit + day.otherCacheHit;
+    const miss = day.flashCacheMiss + day.proCacheMiss + day.otherCacheMiss;
+    const response = day.flashResponse + day.proResponse + day.otherResponse;
     return { date: day.date, hit, miss, response, total: hit + miss + response };
   });
   const maxVal = Math.max(...points.map((point) => point.total), 1);
@@ -521,7 +530,7 @@ function UsageChart({
     state === "loading"
       ? "查询中…"
       : state === "nokey"
-        ? "未配置用量 Token"
+        ? "未配置中转访问令牌"
         : state === "error"
           ? error
           : "暂无数据";
@@ -614,6 +623,7 @@ function UsageChart({
   );
 }
 
+/* Upstream DeepSeek credential settings retained only as an attribution reference.
 function SettingsPanel({
   onBack,
   onUsageLoaded,
@@ -978,6 +988,191 @@ function SettingsPanel({
     </section>
   );
 }
+*/
+
+type ProviderDraft = ProviderConfig & { token: string; clearToken: boolean };
+
+function SettingsPanel({
+  config: initialConfig,
+  onConfigChanged,
+  onBack,
+  onRefreshIntervalChanged,
+  onAutoRefreshChanged,
+}: {
+  config: AppConfig | null;
+  onConfigChanged: (config: AppConfig) => void;
+  onBack: () => void;
+  onRefreshIntervalChanged: (seconds: number) => void;
+  onAutoRefreshChanged: (enabled: boolean) => void;
+}) {
+  const [config, setConfig] = React.useState<AppConfig | null>(initialConfig);
+  const [providers, setProviders] = React.useState<ProviderDraft[]>([]);
+  const [selectedId, setSelectedId] = React.useState("");
+  const [adminKey, setAdminKey] = React.useState("");
+  const [clearAdminKey, setClearAdminKey] = React.useState(false);
+  const [status, setStatus] = React.useState("正在读取本地配置");
+  const [busy, setBusy] = React.useState(false);
+  const [refresh, setRefresh] = React.useState(60);
+  const [autoRefresh, setAutoRefresh] = React.useState(false);
+  const [autostart, setAutostart] = React.useState(false);
+  const [appVersion, setAppVersion] = React.useState("3.0.0");
+
+  const applyConfig = React.useCallback((next: AppConfig) => {
+    setConfig(next);
+    setProviders(next.providers.map((provider) => ({ ...provider, token: "", clearToken: false })));
+    setSelectedId(next.selectedProviderId);
+    setRefresh(next.refreshIntervalSeconds || 60);
+    setAutoRefresh(next.autoRefreshEnabled);
+    setAutostart(next.autostart);
+    onConfigChanged(next);
+  }, [onConfigChanged]);
+
+  React.useEffect(() => {
+    void invoke<AppConfig>("get_app_config")
+      .then((next) => {
+        applyConfig(next);
+        setStatus("配置已加载");
+      })
+      .catch((error) => setStatus(typeof error === "string" ? error : "配置读取失败"));
+    void getVersion().then(setAppVersion).catch(() => setAppVersion("3.0.0"));
+  }, [applyConfig]);
+
+  const selectedIndex = Math.max(0, providers.findIndex((provider) => provider.id === selectedId));
+  const selected = providers[selectedIndex] ?? null;
+  const updateSelected = (patch: Partial<ProviderDraft>) => {
+    setProviders((items) => items.map((item, index) => index === selectedIndex ? { ...item, ...patch } : item));
+  };
+  const addProvider = () => {
+    const id = `relay-${Date.now()}`;
+    setProviders((items) => [...items, {
+      id,
+      name: `中转 ${items.length + 1}`,
+      baseUrl: "",
+      userId: "",
+      tokenConfigured: false,
+      token: "",
+      clearToken: false,
+    }]);
+    setSelectedId(id);
+  };
+  const removeProvider = () => {
+    if (providers.length <= 1) return;
+    const next = providers.filter((item) => item.id !== selectedId);
+    setProviders(next);
+    setSelectedId(next[Math.max(0, selectedIndex - 1)].id);
+  };
+
+  const saveProviders = () => {
+    setBusy(true);
+    setStatus("正在保存并验证配置…");
+    void invoke<AppConfig>("save_providers", {
+      providers: providers.map((provider) => ({
+        id: provider.id,
+        name: provider.name,
+        baseUrl: provider.baseUrl,
+        userId: provider.userId,
+        token: provider.token.trim() || null,
+        clearToken: provider.clearToken,
+      })),
+      selectedProviderId: selectedId,
+      adminKey: adminKey.trim() || null,
+      clearAdminKey,
+    })
+      .then((next) => {
+        applyConfig(next);
+        setAdminKey("");
+        setClearAdminKey(false);
+        return Promise.all([invoke<BalanceData>("fetch_balance"), fetchCurrentUsage()]);
+      })
+      .then(([balance, usage]) => setStatus(`保存成功 · 余额 $${balance.totalBalance} · 本月 ${fmtMoney(usage.monthCost)}`))
+      .catch((error) => setStatus(typeof error === "string" ? error : "保存失败"))
+      .finally(() => setBusy(false));
+  };
+
+  const saveRefreshInterval = (seconds: number) => {
+    setRefresh(seconds);
+    onRefreshIntervalChanged(seconds);
+    void invoke<AppConfig>("save_refresh_interval", { refreshIntervalSeconds: seconds })
+      .then(applyConfig)
+      .catch(() => undefined);
+  };
+  const saveAutoRefresh = (enabled: boolean) => {
+    setAutoRefresh(enabled);
+    onAutoRefreshChanged(enabled);
+    void invoke<AppConfig>("save_auto_refresh_enabled", { autoRefreshEnabled: enabled })
+      .then(applyConfig)
+      .catch(() => undefined);
+  };
+  const saveAutostart = (enabled: boolean) => {
+    setAutostart(enabled);
+    void invoke<AppConfig>("save_autostart", { autostart: enabled })
+      .then(applyConfig)
+      .catch(() => setAutostart(!enabled));
+  };
+
+  return (
+    <section className="settings-panel" data-testid="settings-panel">
+      <button className="floating-close settings-close" onClick={onBack} aria-label="返回主面板"><X size={20} /></button>
+      <div className="settings-inner">
+        <header className="settings-header" data-tauri-drag-region>
+          <BrandIcon size={42} />
+          <div><h1>Token Monitor</h1><p>设置</p></div>
+        </header>
+
+        <SettingsSection icon={<CreditCard size={15} />} title="中转账户">
+          <p>余额与 Token 明细均直接读取所选中转站；每个账户单独保存。</p>
+          <div className="provider-toolbar">
+            <select value={selectedId} onChange={(event) => setSelectedId(event.target.value)}>
+              {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+            </select>
+            <button className="secondary square" onClick={addProvider} title="新增中转">＋</button>
+            <button className="secondary square" onClick={removeProvider} disabled={providers.length <= 1} title="删除中转">−</button>
+          </div>
+          {selected && (
+            <div className="provider-form">
+              <label><span>名称</span><input value={selected.name} onChange={(event) => updateSelected({ name: event.target.value })} /></label>
+              <label><span>中转地址</span><input value={selected.baseUrl} placeholder="https://example.com" onChange={(event) => updateSelected({ baseUrl: event.target.value })} /></label>
+              <label><span>访问令牌</span><input type="password" value={selected.token} placeholder={selected.tokenConfigured && !selected.clearToken ? "已加密保存；留空保持" : "请输入访问令牌"} onChange={(event) => updateSelected({ token: event.target.value, clearToken: false })} /></label>
+              <label><span>用户 ID</span><input value={selected.userId} onChange={(event) => updateSelected({ userId: event.target.value })} /></label>
+              <div className="settings-actions compact">
+                <span className={selected.tokenConfigured && !selected.clearToken ? "configured" : "configured muted-status"}>
+                  <CheckCircle2 size={16} />{selected.tokenConfigured && !selected.clearToken ? "令牌已配置" : "令牌未配置"}
+                </span>
+                <button className="secondary" onClick={() => updateSelected({ token: "", clearToken: true, tokenConfigured: false })}>清除令牌</button>
+              </div>
+            </div>
+          )}
+        </SettingsSection>
+
+        <SettingsSection icon={<KeyRound size={15} />} title="OpenAI Admin Key（可选）">
+          <p>仅作为官方 OpenAI 组织用量的备用配置；普通中转无需填写。</p>
+          <div className="key-row"><input type="password" value={adminKey} placeholder={config?.adminKeyConfigured && !clearAdminKey ? "已加密保存；留空保持" : "sk-admin-..."} onChange={(event) => { setAdminKey(event.target.value); setClearAdminKey(false); }} /></div>
+          <div className="settings-actions compact">
+            <span className={config?.adminKeyConfigured && !clearAdminKey ? "configured" : "configured muted-status"}><CheckCircle2 size={16} />{config?.adminKeyConfigured && !clearAdminKey ? "已配置" : "未配置"}</span>
+            <button className="secondary" onClick={() => { setAdminKey(""); setClearAdminKey(true); }}>清除</button>
+          </div>
+        </SettingsSection>
+
+        <div className="settings-save-row">
+          <button className="primary" onClick={saveProviders} disabled={busy}>{busy ? "保存中…" : "验证并保存"}</button>
+          <span>{status}</span>
+        </div>
+
+        <SettingsSection icon={<Power size={15} />} title="开机自启">
+          <Toggle label="登录 Windows 时自动启动" checked={autostart} onChange={saveAutostart} />
+        </SettingsSection>
+        <SettingsSection icon={<RefreshCw size={15} />} title="自动刷新">
+          <Toggle label="启用自动刷新" checked={autoRefresh} onChange={saveAutoRefresh} />
+          {autoRefresh && <div className="segmented">{refreshOptions.map((option) => <button key={option.value} className={refresh === option.value ? "selected" : ""} onClick={() => saveRefreshInterval(option.value)}>{option.label}</button>)}</div>}
+        </SettingsSection>
+        <SettingsSection icon={<Info size={15} />} title="关于">
+          <div className="version-row"><span>版本</span><strong>v{appVersion}</strong></div>
+          <p className="muted config-path"><span>配置：</span><span>{config?.configPath ?? "%LOCALAPPDATA%\\TokenMonitor\\settings.json"}</span></p>
+        </SettingsSection>
+      </div>
+    </section>
+  );
+}
 
 function SettingsSection({
   icon,
@@ -1030,7 +1225,7 @@ function ModelDetailPanel({
 }) {
   const isFlash = model === "flash";
   const data = usage?.models.find((item) => item.key === model) ?? null;
-  const title = isFlash ? "V4 Flash" : "V4 Pro";
+  const title = data?.name ?? "暂无模型";
   const tintClass = isFlash ? "flash" : "pro";
   const cost = data ? fmtMoney(data.cost) : "—";
   const totalText = data ? fmtTokensShort(data.totalTokens) : "—";
@@ -1145,7 +1340,7 @@ function ModelDetailPanel({
           </>
         ) : (
           <div className="chart-placeholder">
-            {usageState === "nokey" ? "未配置用量 Token" : usageState === "loading" ? "查询中…" : "暂无数据"}
+            {usageState === "nokey" ? "未配置中转访问令牌" : usageState === "loading" ? "查询中…" : "暂无数据"}
           </div>
         )}
       </article>
@@ -1154,7 +1349,7 @@ function ModelDetailPanel({
 }
 
 // Apply the saved theme before first render to avoid a flash of the wrong skin.
-document.documentElement.setAttribute("data-theme", localStorage.getItem("ui-theme") || "dark");
+document.documentElement.setAttribute("data-theme", localStorage.getItem("ui-theme") || "light");
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

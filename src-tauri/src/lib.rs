@@ -1,78 +1,238 @@
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use chrono::{Datelike, Duration as ChronoDuration, Local, TimeZone};
     use serde::{Deserialize, Serialize};
+    use serde_json::Value;
     use std::{
+        collections::{BTreeMap, HashMap, HashSet},
+        ffi::c_void,
         fs,
-        io::Read,
-        os::windows::fs::OpenOptionsExt,
-        path::{Path, PathBuf},
+        path::PathBuf,
         process::Command,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
-        thread,
-        time::Duration,
+        ptr,
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
     use tauri::{
         menu::{Menu, MenuItem},
         tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-        webview::PageLoadEvent,
-        Emitter, Manager, PhysicalPosition, Position, WebviewWindow,
+        Manager, PhysicalPosition, Position, WebviewWindow,
     };
 
-    #[derive(Debug, Default, Deserialize, Serialize)]
+    #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Provider {
+        id: String,
+        name: String,
+        base_url: String,
+        token_protected: String,
+        user_id: String,
+    }
+
+    #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
     struct StoredConfig {
-        api_key: Option<String>,
+        #[serde(default, rename = "proxies")]
+        providers: Vec<Provider>,
         #[serde(default)]
-        usage_token: Option<String>,
+        selected_proxy_id: String,
+        #[serde(default)]
+        admin_key_protected: String,
+        #[serde(default, rename = "refreshSeconds")]
         refresh_interval_seconds: u64,
-        #[serde(default)]
+        #[serde(default, rename = "autoRefresh")]
         auto_refresh_enabled: bool,
+        #[serde(default)]
         autostart: bool,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProviderView {
+        id: String,
+        name: String,
+        base_url: String,
+        user_id: String,
+        token_configured: bool,
     }
 
     #[derive(Debug, Serialize)]
     #[serde(rename_all = "camelCase")]
     struct AppConfig {
-        api_key_configured: bool,
-        api_key_preview: Option<String>,
-        usage_token_configured: bool,
+        providers: Vec<ProviderView>,
+        selected_provider_id: String,
+        admin_key_configured: bool,
         refresh_interval_seconds: u64,
         auto_refresh_enabled: bool,
         autostart: bool,
         config_path: String,
     }
 
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProviderInput {
+        id: String,
+        name: String,
+        base_url: String,
+        user_id: String,
+        token: Option<String>,
+        #[serde(default)]
+        clear_token: bool,
+    }
+
+    #[derive(Debug, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BalanceResult {
+        is_available: bool,
+        currency: String,
+        total_balance: String,
+        granted_balance: String,
+        topped_up_balance: String,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UsageModelSummary {
+        key: String,
+        name: String,
+        total_tokens: u64,
+        request_count: u64,
+        cache_hit_tokens: u64,
+        cache_miss_tokens: u64,
+        response_tokens: u64,
+        cost: f64,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UsageDaySummary {
+        date: String,
+        flash_tokens: u64,
+        flash_cache_hit: u64,
+        flash_cache_miss: u64,
+        flash_response: u64,
+        pro_tokens: u64,
+        pro_cache_hit: u64,
+        pro_cache_miss: u64,
+        pro_response: u64,
+        other_cache_hit: u64,
+        other_cache_miss: u64,
+        other_response: u64,
+        total_tokens: u64,
+        total_cost: f64,
+    }
+
+    #[derive(Debug, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UsageResult {
+        models: Vec<UsageModelSummary>,
+        days: Vec<UsageDaySummary>,
+        month_cost: f64,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct Aggregate {
+        input: u64,
+        cached: u64,
+        output: u64,
+        requests: u64,
+        cost: f64,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct DayAggregate {
+        models: HashMap<String, Aggregate>,
+        cost: f64,
+    }
+
+    #[repr(C)]
+    struct DataBlob {
+        size: u32,
+        data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            input: *const DataBlob,
+            description: *const u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *const c_void,
+            flags: u32,
+            output: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            input: *const DataBlob,
+            description: *mut *mut u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *const c_void,
+            flags: u32,
+            output: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
     fn config_path() -> Result<PathBuf, String> {
-        let appdata = std::env::var_os("APPDATA").ok_or("APPDATA is not available")?;
-        Ok(PathBuf::from(appdata)
-            .join("DeepSeekMonitorWindows")
-            .join("config.json"))
+        let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA 不可用")?;
+        Ok(PathBuf::from(local).join("TokenMonitor").join("settings.json"))
+    }
+
+    fn new_id() -> String {
+        format!(
+            "relay-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    }
+
+    fn normalize_config(mut config: StoredConfig) -> StoredConfig {
+        if config.providers.is_empty() {
+            config.providers.push(Provider {
+                id: new_id(),
+                name: "中转 1".into(),
+                ..Provider::default()
+            });
+        }
+        for (index, provider) in config.providers.iter_mut().enumerate() {
+            if provider.id.trim().is_empty() {
+                provider.id = new_id();
+            }
+            if provider.name.trim().is_empty() {
+                provider.name = format!("中转 {}", index + 1);
+            }
+            provider.base_url = provider.base_url.trim().trim_end_matches('/').to_string();
+            provider.user_id = provider.user_id.trim().to_string();
+        }
+        if !config
+            .providers
+            .iter()
+            .any(|item| item.id == config.selected_proxy_id)
+        {
+            config.selected_proxy_id = config.providers[0].id.clone();
+        }
+        config.refresh_interval_seconds = match config.refresh_interval_seconds {
+            10 | 15 | 60 | 180 => config.refresh_interval_seconds,
+            _ => 15,
+        };
+        config
     }
 
     fn read_stored_config() -> Result<StoredConfig, String> {
         let path = config_path()?;
         if !path.exists() {
-            return Ok(StoredConfig {
-                refresh_interval_seconds: 60,
-                ..StoredConfig::default()
-            });
+            return Ok(normalize_config(StoredConfig::default()));
         }
-
-        let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-        let mut config: StoredConfig =
-            serde_json::from_str(&text).map_err(|error| error.to_string())?;
-        config.refresh_interval_seconds =
-            normalize_refresh_interval_seconds(config.refresh_interval_seconds);
-        Ok(config)
-    }
-
-    fn normalize_refresh_interval_seconds(value: u64) -> u64 {
-        match value {
-            60 | 300 | 1800 | 3600 => value,
-            _ => 60,
-        }
+        let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let config = serde_json::from_str(&text).unwrap_or_default();
+        Ok(normalize_config(config))
     }
 
     fn write_stored_config(config: &StoredConfig) -> Result<(), String> {
@@ -80,52 +240,106 @@ pub fn run() {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-
-        let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
+        let text = serde_json::to_string_pretty(&normalize_config(config.clone()))
+            .map_err(|error| error.to_string())?;
         fs::write(path, text).map_err(|error| error.to_string())
     }
 
-    fn api_key_preview(api_key: &str) -> String {
-        let chars: Vec<char> = api_key.chars().collect();
-        if chars.len() <= 12 {
-            return "已保存".to_string();
+    fn crypt(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+        if input.is_empty() {
+            return Ok(Vec::new());
         }
+        let source = DataBlob {
+            size: input.len() as u32,
+            data: input.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            size: 0,
+            data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            if protect {
+                CryptProtectData(
+                    &source,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    1,
+                    &mut output,
+                )
+            } else {
+                CryptUnprotectData(
+                    &source,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    1,
+                    &mut output,
+                )
+            }
+        };
+        if ok == 0 {
+            return Err(format!("Windows 密钥加解密失败：{}", std::io::Error::last_os_error()));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(output.data, output.size as usize).to_vec() };
+        unsafe {
+            LocalFree(output.data as *mut c_void);
+        }
+        Ok(bytes)
+    }
 
-        let start: String = chars.iter().take(7).collect();
-        let end: String = chars
-            .iter()
-            .rev()
-            .take(4)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("{start}...{end}")
+    fn protect_secret(value: &str) -> Result<String, String> {
+        Ok(BASE64.encode(crypt(value.as_bytes(), true)?))
+    }
+
+    fn unprotect_secret(value: &str) -> Result<String, String> {
+        if value.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let encrypted = BASE64.decode(value).map_err(|error| format!("密钥格式错误：{error}"))?;
+        String::from_utf8(crypt(&encrypted, false)?).map_err(|error| format!("密钥编码错误：{error}"))
     }
 
     fn to_app_config(config: StoredConfig) -> Result<AppConfig, String> {
-        let path = config_path()?;
-        let api_key_preview = config
-            .api_key
-            .as_ref()
-            .filter(|value| !value.is_empty())
-            .map(|value| api_key_preview(value));
-
-        let usage_token_configured = config
-            .usage_token
-            .as_ref()
-            .map(|value| !value.is_empty())
-            .unwrap_or(false);
-
         Ok(AppConfig {
-            api_key_configured: api_key_preview.is_some(),
-            api_key_preview,
-            usage_token_configured,
+            providers: config
+                .providers
+                .iter()
+                .map(|item| ProviderView {
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    base_url: item.base_url.clone(),
+                    user_id: item.user_id.clone(),
+                    token_configured: !item.token_protected.is_empty(),
+                })
+                .collect(),
+            selected_provider_id: config.selected_proxy_id,
+            admin_key_configured: !config.admin_key_protected.is_empty(),
             refresh_interval_seconds: config.refresh_interval_seconds,
             auto_refresh_enabled: config.auto_refresh_enabled,
             autostart: config.autostart,
-            config_path: path.to_string_lossy().to_string(),
+            config_path: config_path()?.to_string_lossy().to_string(),
         })
+    }
+
+    fn active_provider(config: &StoredConfig) -> Result<(Provider, String), String> {
+        let provider = config
+            .providers
+            .iter()
+            .find(|item| item.id == config.selected_proxy_id)
+            .or_else(|| config.providers.first())
+            .cloned()
+            .ok_or("未配置中转")?;
+        if provider.base_url.is_empty() || provider.token_protected.is_empty() {
+            return Err("未配置中转地址或访问令牌".into());
+        }
+        let token = unprotect_secret(&provider.token_protected)?;
+        if token.is_empty() {
+            return Err("访问令牌无法解密，请在设置中重新输入".into());
+        }
+        Ok((provider, token))
     }
 
     fn position_near_tray(window: &WebviewWindow) -> tauri::Result<()> {
@@ -134,22 +348,16 @@ pub fn run() {
             .monitor_from_point(cursor.x, cursor.y)?
             .or(window.current_monitor()?)
             .or(window.primary_monitor()?)
-            .ok_or_else(|| tauri::Error::WindowNotFound)?;
-
-        let work_area = monitor.work_area();
-        let scale_factor = monitor.scale_factor();
+            .ok_or(tauri::Error::WindowNotFound)?;
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
         let size = window.outer_size()?;
-        let margin = (12.0 * scale_factor).round() as i32;
-        let width = size.width as i32;
-        let height = size.height as i32;
-        let right = work_area.position.x + work_area.size.width as i32;
-        let bottom = work_area.position.y + work_area.size.height as i32;
-        let x = right - width - margin;
-        let y = bottom - height - margin;
-
+        let margin = (12.0 * scale).round() as i32;
+        let x = area.position.x + area.size.width as i32 - size.width as i32 - margin;
+        let y = area.position.y + area.size.height as i32 - size.height as i32 - margin;
         window.set_position(Position::Physical(PhysicalPosition::new(
-            x.max(work_area.position.x),
-            y.max(work_area.position.y),
+            x.max(area.position.x),
+            y.max(area.position.y),
         )))
     }
 
@@ -170,22 +378,66 @@ pub fn run() {
     }
 
     #[tauri::command]
-    fn save_api_key(api_key: String) -> Result<AppConfig, String> {
-        let value = api_key.trim().to_string();
-        if value.is_empty() {
-            return Err("API Key 不能为空".to_string());
-        }
-
+    fn select_provider(provider_id: String) -> Result<AppConfig, String> {
         let mut config = read_stored_config()?;
-        config.api_key = Some(value);
+        if !config.providers.iter().any(|item| item.id == provider_id) {
+            return Err("中转不存在".into());
+        }
+        config.selected_proxy_id = provider_id;
         write_stored_config(&config)?;
         to_app_config(config)
     }
 
     #[tauri::command]
-    fn clear_api_key() -> Result<AppConfig, String> {
+    fn save_providers(
+        providers: Vec<ProviderInput>,
+        selected_provider_id: String,
+        admin_key: Option<String>,
+        clear_admin_key: bool,
+    ) -> Result<AppConfig, String> {
+        if providers.is_empty() {
+            return Err("至少保留一个中转".into());
+        }
         let mut config = read_stored_config()?;
-        config.api_key = None;
+        let old: HashMap<String, String> = config
+            .providers
+            .iter()
+            .map(|item| (item.id.clone(), item.token_protected.clone()))
+            .collect();
+        let mut next = Vec::new();
+        for item in providers {
+            let name = item.name.trim();
+            let base_url = item.base_url.trim().trim_end_matches('/');
+            if name.is_empty() {
+                return Err("中转名称不能为空".into());
+            }
+            let parsed = reqwest::Url::parse(base_url).map_err(|_| format!("{name} 的地址无效"))?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err(format!("{name} 的地址必须以 http:// 或 https:// 开头"));
+            }
+            let token_protected = if item.clear_token {
+                String::new()
+            } else if let Some(token) = item.token.filter(|value| !value.trim().is_empty()) {
+                protect_secret(token.trim())?
+            } else {
+                old.get(&item.id).cloned().unwrap_or_default()
+            };
+            next.push(Provider {
+                id: if item.id.trim().is_empty() { new_id() } else { item.id },
+                name: name.to_string(),
+                base_url: base_url.to_string(),
+                token_protected,
+                user_id: item.user_id.trim().to_string(),
+            });
+        }
+        config.providers = next;
+        config.selected_proxy_id = selected_provider_id;
+        if clear_admin_key {
+            config.admin_key_protected.clear();
+        } else if let Some(value) = admin_key.filter(|value| !value.trim().is_empty()) {
+            config.admin_key_protected = protect_secret(value.trim())?;
+        }
+        config = normalize_config(config);
         write_stored_config(&config)?;
         to_app_config(config)
     }
@@ -193,8 +445,8 @@ pub fn run() {
     #[tauri::command]
     fn save_refresh_interval(refresh_interval_seconds: u64) -> Result<AppConfig, String> {
         let mut config = read_stored_config()?;
-        config.refresh_interval_seconds =
-            normalize_refresh_interval_seconds(refresh_interval_seconds);
+        config.refresh_interval_seconds = refresh_interval_seconds;
+        config = normalize_config(config);
         write_stored_config(&config)?;
         to_app_config(config)
     }
@@ -208,30 +460,21 @@ pub fn run() {
     }
 
     fn apply_autostart(enabled: bool) -> Result<(), String> {
-        let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        let value_name = "DeepSeekMonitorWindows";
-
-        if enabled {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let name = "TokenMonitor";
+        let status = if enabled {
             let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-            let exe_arg = exe.to_string_lossy().to_string();
-            let status = Command::new("reg")
-                .args(["add", run_key, "/v", value_name, "/t", "REG_SZ", "/d"])
-                .arg(exe_arg)
+            Command::new("reg")
+                .args(["add", key, "/v", name, "/t", "REG_SZ", "/d"])
+                .arg(format!("\"{}\"", exe.to_string_lossy()))
                 .args(["/f"])
                 .status()
-                .map_err(|error| format!("写入开机自启失败：{error}"))?;
-            if !status.success() {
-                return Err("写入开机自启失败".to_string());
-            }
-            return Ok(());
+        } else {
+            Command::new("reg").args(["delete", key, "/v", name, "/f"]).status()
         }
-
-        let status = Command::new("reg")
-            .args(["delete", run_key, "/v", value_name, "/f"])
-            .status()
-            .map_err(|error| format!("关闭开机自启失败：{error}"))?;
-        if !status.success() {
-            return Ok(());
+        .map_err(|error| format!("修改开机自启失败：{error}"))?;
+        if enabled && !status.success() {
+            return Err("修改开机自启失败".into());
         }
         Ok(())
     }
@@ -245,684 +488,400 @@ pub fn run() {
         to_app_config(config)
     }
 
-    #[derive(Debug, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BalanceResult {
-        is_available: bool,
-        currency: String,
-        total_balance: String,
-        granted_balance: String,
-        topped_up_balance: String,
+    async fn get_json(
+        client: &reqwest::Client,
+        url: &str,
+        token: &str,
+        user_id: &str,
+    ) -> Result<Value, String> {
+        let mut request = client
+            .get(url)
+            .bearer_auth(token)
+            .header("User-Agent", "TokenMonitor/3.0")
+            .timeout(Duration::from_secs(30));
+        if !user_id.is_empty() {
+            request = request.header("New-Api-User", user_id);
+        }
+        let response = request.send().await.map_err(|error| format!("网络请求失败：{error}"))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| error.to_string())?;
+        if !status.is_success() {
+            return Err(format!("HTTP {}：{}", status.as_u16(), text.chars().take(120).collect::<String>()));
+        }
+        serde_json::from_str(&text).map_err(|error| format!("响应解析失败：{error}"))
     }
 
-    // 实时查询 DeepSeek 账户余额。DeepSeek 官方仅提供余额接口，无用量接口。
+    fn number(value: Option<&Value>) -> f64 {
+        match value {
+            Some(Value::Number(value)) => value.as_f64().unwrap_or(0.0),
+            Some(Value::String(value)) => value.parse().unwrap_or(0.0),
+            _ => 0.0,
+        }
+    }
+
+    fn text(value: Option<&Value>) -> String {
+        value.and_then(Value::as_str).unwrap_or_default().to_string()
+    }
+
+    fn first_number(value: &Value, keys: &[&str]) -> u64 {
+        keys.iter()
+            .map(|key| number(value.get(*key)).round().max(0.0) as u64)
+            .find(|value| *value > 0)
+            .unwrap_or(0)
+    }
+
+    fn cached_tokens(value: &Value, depth: usize) -> u64 {
+        if depth > 7 {
+            return 0;
+        }
+        if let Value::Object(map) = value {
+            let direct = first_number(
+                value,
+                &[
+                    "cache_read_tokens",
+                    "cached_tokens",
+                    "cache_tokens",
+                    "cache_read_input_tokens",
+                    "input_cached_tokens",
+                ],
+            );
+            if direct > 0 {
+                return direct;
+            }
+            for child in map.values() {
+                let nested = cached_tokens(child, depth + 1);
+                if nested > 0 {
+                    return nested;
+                }
+            }
+        } else if let Value::Array(items) = value {
+            for child in items {
+                let nested = cached_tokens(child, depth + 1);
+                if nested > 0 {
+                    return nested;
+                }
+            }
+        } else if let Value::String(json) = value {
+            if json.trim_start().starts_with('{') || json.trim_start().starts_with('[') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(json) {
+                    return cached_tokens(&parsed, depth + 1);
+                }
+            }
+        }
+        0
+    }
+
     #[tauri::command]
     async fn fetch_balance() -> Result<BalanceResult, String> {
         let config = read_stored_config()?;
-        let api_key = config
-            .api_key
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| "未配置 API Key".to_string())?;
-
+        let (provider, token) = active_provider(&config)?;
         let client = reqwest::Client::new();
-        let response = client
-            .get("https://api.deepseek.com/user/balance")
-            .bearer_auth(&api_key)
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|error| format!("网络请求失败：{error}"))?;
-
-        match response.status().as_u16() {
-            200 => {}
-            401 => return Err("API Key 无效或已过期".to_string()),
-            429 => return Err("请求过于频繁，请稍后再试".to_string()),
-            code if code >= 500 => return Err(format!("DeepSeek 服务器错误：{code}")),
-            code => return Err(format!("请求失败：HTTP {code}")),
-        }
-
-        #[derive(Deserialize)]
-        struct BalanceInfo {
-            currency: String,
-            total_balance: String,
-            granted_balance: String,
-            topped_up_balance: String,
-        }
-        #[derive(Deserialize)]
-        struct BalanceResponse {
-            is_available: bool,
-            balance_infos: Vec<BalanceInfo>,
-        }
-
-        let data: BalanceResponse = response
-            .json()
-            .await
-            .map_err(|error| format!("解析余额数据失败：{error}"))?;
-
-        let info = data
-            .balance_infos
-            .into_iter()
-            .next()
-            .ok_or_else(|| "余额信息为空".to_string())?;
-
-        Ok(BalanceResult {
-            is_available: data.is_available,
-            currency: info.currency,
-            total_balance: info.total_balance,
-            granted_balance: info.granted_balance,
-            topped_up_balance: info.topped_up_balance,
-        })
-    }
-
-    #[tauri::command]
-    fn save_usage_token(usage_token: String) -> Result<AppConfig, String> {
-        let value = usage_token.trim().to_string();
-        if value.is_empty() {
-            return Err("用量 Token 不能为空".to_string());
-        }
-        let mut config = read_stored_config()?;
-        config.usage_token = Some(value);
-        write_stored_config(&config)?;
-        to_app_config(config)
-    }
-
-    #[tauri::command]
-    fn clear_usage_token() -> Result<AppConfig, String> {
-        let mut config = read_stored_config()?;
-        config.usage_token = None;
-        write_stored_config(&config)?;
-        to_app_config(config)
-    }
-
-    const USAGE_TOKEN_TITLE_PREFIX: &str = "DSM_USAGE_TOKEN:";
-
-    fn capture_usage_token(app: &tauri::AppHandle, token: String) -> Result<AppConfig, String> {
-        let value = token.trim().to_string();
-        if value.is_empty() {
-            return Err("用量 Token 为空".to_string());
-        }
-        let mut config = read_stored_config()?;
-        config.usage_token = Some(value);
-        write_stored_config(&config)?;
-        let app_config = to_app_config(config)?;
-
-        // 标记本次同步已成功，避免 watcher 在窗口关闭后误发"结束等待"事件
-        if let Some(flag) = app.try_state::<Arc<AtomicBool>>() {
-            flag.store(true, Ordering::SeqCst);
-        }
-
-        if let Some(window) = app.get_webview_window("login-sync") {
-            let _ = window.close();
-        }
-
-        let _ = app.emit("usage-token-captured", &app_config);
-
-        Ok(app_config)
-    }
-
-    // 用 token 试调平台用量接口，验证它确实是有效的用量 token。
-    async fn verify_usage_token(token: &str, month: u32, year: u32) -> Result<(), String> {
-        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                  (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
-        let url =
-            format!("https://platform.deepseek.com/api/v0/usage/amount?month={month}&year={year}");
-        let resp = reqwest::Client::new()
-            .get(&url)
-            .bearer_auth(token)
-            .header("x-app-version", "1.0.0")
-            .header("Accept", "*/*")
-            .header("User-Agent", ua)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|error| format!("验证 token 失败：{error}"))?;
-        if resp.status().as_u16() == 200 {
-            Ok(())
-        } else {
-            Err(format!("token 无效：HTTP {}", resp.status().as_u16()))
-        }
-    }
-
-    fn read_shared_text(path: &Path) -> Option<String> {
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0x1 | 0x2 | 0x4)
-            .open(path)
-            .ok()?;
-        let metadata = file.metadata().ok()?;
-        if metadata.len() == 0 || metadata.len() > 20 * 1024 * 1024 {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.read_to_end(&mut bytes).ok()?;
-        Some(String::from_utf8_lossy(&bytes).replace('\0', ""))
-    }
-
-    fn extract_user_api_token(text: &str) -> Option<String> {
-        let mut search_from = 0;
-        let marker = "\"token\":\"";
-        while let Some(relative_index) = text[search_from..].find(marker) {
-            let token_start = search_from + relative_index + marker.len();
-            let token_end = token_start + text[token_start..].find('"')?;
-            let token = &text[token_start..token_end];
-            let context_end = (token_end + 1800).min(text.len());
-            let context = &text[token_end..context_end];
-            if token.len() > 20
-                && context.contains("\"id_profile\"")
-                && context.contains("\"feature_gates\"")
-            {
-                return Some(token.to_string());
-            }
-            search_from = token_end + 1;
-        }
-        None
-    }
-
-    fn find_webview_cached_usage_token() -> Option<String> {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")?;
-        let cache_dir = PathBuf::from(local_app_data)
-            .join("com.deepseek.monitor.windows")
-            .join("EBWebView")
-            .join("Default")
-            .join("Cache")
-            .join("Cache_Data");
-        let entries = fs::read_dir(cache_dir).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if let Some(text) = read_shared_text(&path) {
-                if let Some(token) = extract_user_api_token(&text) {
-                    return Some(token);
-                }
-            }
-        }
-        None
-    }
-
-    fn start_usage_title_watcher(app: tauri::AppHandle) {
-        thread::spawn(move || {
-            // 登录页加载并触发平台 API 请求需要时间，等待后再开始扫缓存
-            thread::sleep(Duration::from_secs(3));
-            for _ in 0..1200 {
-                if let Some(token) = find_webview_cached_usage_token() {
-                    let _ = capture_usage_token(&app, token);
-                    return;
-                }
-
-                let Some(window) = app.get_webview_window("login-sync") else {
-                    // 窗口已关闭：若不是因成功捕获而关闭，才通知前端结束等待
-                    let captured = app
-                        .try_state::<Arc<AtomicBool>>()
-                        .map(|flag| flag.load(Ordering::SeqCst))
-                        .unwrap_or(false);
-                    if !captured {
-                        let _ = app.emit("usage-sync-ended", ());
-                    }
-                    return;
-                };
-
-                if let Ok(title) = window.title() {
-                    if let Some(rest) = title.strip_prefix(USAGE_TOKEN_TITLE_PREFIX) {
-                        // 注入脚本写入的格式：{year}:{month}:{token}
-                        let mut parts = rest.splitn(3, ':');
-                        if let (Some(y), Some(m), Some(tok)) =
-                            (parts.next(), parts.next(), parts.next())
-                        {
-                            if let (Ok(year), Ok(month)) = (y.parse::<u32>(), m.parse::<u32>()) {
-                                let token = tok.to_string();
-                                // 验证 token 真能调用用量接口，过滤登录中途的临时 token
-                                let verified = tauri::async_runtime::block_on(
-                                    verify_usage_token(&token, month, year),
-                                );
-                                if verified.is_ok() {
-                                    let _ = capture_usage_token(&app, token);
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                thread::sleep(Duration::from_millis(1500));
-            }
-            // 30 分钟超时，若仍未成功则通知前端结束等待
-            let captured = app
-                .try_state::<Arc<AtomicBool>>()
-                .map(|flag| flag.load(Ordering::SeqCst))
-                .unwrap_or(false);
-            if !captured {
-                let _ = app.emit("usage-sync-ended", ());
-            }
-        });
-    }
-
-    // 在登录窗口注入，hook fetch / XMLHttpRequest，主动从平台 API 请求的
-    // Authorization 头里抓 Bearer token。登录后页面自动调 API 即可即时捕获，
-    // 不再依赖 WebView2 磁盘缓存的延迟落盘。
-    const USAGE_SYNC_POLL_JS: &str = r#"
-    (function() {
-      if (window.__dsm_token_hook__) return;
-      window.__dsm_token_hook__ = true;
-      var done = false;
-      var pending = false;
-
-      function deliver(token) {
-        if (done) return;
-        if (!token || typeof token !== 'string') return;
-        token = token.trim();
-        if (token.length < 20) return;
-        var now = new Date();
-        var y = now.getFullYear();
-        var m = now.getMonth() + 1;
-        // 主通道：写入 document.title，原生侧 window.title() 读取。
-        // 外部网站窗口默认不注入 __TAURI__，此通道不依赖它，最可靠。
-        try { document.title = 'DSM_USAGE_TOKEN:' + y + ':' + m + ':' + token; } catch (e) {}
-        // 辅通道：若本窗口恰好可用 __TAURI__，直接上报更快
-        try {
-          if (!pending && window.__TAURI__ && window.__TAURI__.core) {
-            pending = true;
-            window.__TAURI__.core.invoke('usage_token_captured', {
-              token: token, month: m, year: y
-            }).then(function() { done = true; }).catch(function() { pending = false; });
-          }
-        } catch (e) {}
-      }
-
-      function fromAuth(value) {
-        if (!value) return;
-        var m = /Bearer\s+(\S+)/i.exec(String(value));
-        if (m && m[1]) deliver(m[1]);
-      }
-
-      var origFetch = window.fetch;
-      if (typeof origFetch === 'function') {
-        window.fetch = function(input, init) {
-          try {
-            var headers = (init && init.headers) || (input && input.headers);
-            if (headers) {
-              if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-                fromAuth(headers.get('authorization'));
-              } else if (Array.isArray(headers)) {
-                for (var i = 0; i < headers.length; i++) {
-                  if (headers[i] && String(headers[i][0]).toLowerCase() === 'authorization') {
-                    fromAuth(headers[i][1]);
-                  }
-                }
-              } else if (typeof headers === 'object') {
-                for (var k in headers) {
-                  if (k.toLowerCase() === 'authorization') fromAuth(headers[k]);
-                }
-              }
-            }
-          } catch (e) {}
-          return origFetch.apply(this, arguments);
-        };
-      }
-
-      var origSet = XMLHttpRequest.prototype.setRequestHeader;
-      XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
-        try {
-          if (name && String(name).toLowerCase() === 'authorization') fromAuth(value);
-        } catch (e) {}
-        return origSet.apply(this, arguments);
-      };
-    })();
-    "#;
-
-    #[tauri::command]
-    async fn start_usage_sync(app: tauri::AppHandle) -> Result<bool, String> {
-        // 重置本次同步的成功标志
-        if let Some(flag) = app.try_state::<Arc<AtomicBool>>() {
-            flag.store(false, Ordering::SeqCst);
-        }
-
-        // 先扫一次缓存：登录完成后重复点击本命令，缓存落盘后即可命中
-        if let Some(token) = find_webview_cached_usage_token() {
-            capture_usage_token(&app, token)?;
-            return Ok(true);
-        }
-
-        // 登录窗口已存在：刷新它，促使用量页重新请求接口、把响应写入缓存，
-        // 用户随后再点一次本按钮即可命中。不重复弹新窗口、不死等。
-        if app.get_webview_window("login-sync").is_some() {
-            if let Some(window) = app.get_webview_window("login-sync") {
-                let _ = window.eval("location.reload();");
-            }
-            return Ok(false);
-        }
-
-        let url = tauri::WebviewUrl::External("https://platform.deepseek.com".parse().unwrap());
-        tauri::WebviewWindowBuilder::new(
-            &app,
-            "login-sync",
-            url,
+        let json = get_json(
+            &client,
+            &format!("{}/api/user/self", provider.base_url),
+            &token,
+            &provider.user_id,
         )
-        .title("DeepSeek 账号登录")
-        .inner_size(480.0, 720.0)
-        .min_inner_size(360.0, 480.0)
-        .resizable(true)
-        .center()
-        .visible(true)
-        .initialization_script(USAGE_SYNC_POLL_JS)
-        .on_page_load(|window, payload| {
-            if matches!(payload.event(), PageLoadEvent::Finished)
-                && payload
-                    .url()
-                    .host_str()
-                    .is_some_and(|host| host == "platform.deepseek.com")
-            {
-                // 双保险：万一 initialization_script 未注入，页面加载完再装一次 hook
-                let _ = window.eval(USAGE_SYNC_POLL_JS);
-            }
+        .await?;
+        if json.get("success").and_then(Value::as_bool) == Some(false) {
+            return Err(text(json.get("message")));
+        }
+        let data = json.get("data").ok_or("额度响应缺少 data")?;
+        let remaining = number(data.get("quota")) / 500_000.0;
+        let used = number(data.get("used_quota")) / 500_000.0;
+        Ok(BalanceResult {
+            is_available: remaining > 0.0,
+            currency: "USD".into(),
+            total_balance: format!("{remaining:.2}"),
+            granted_balance: format!("{used:.2}"),
+            topped_up_balance: format!("{:.2}", remaining + used),
         })
-        .build()
-        .map_err(|error| format!("打开登录窗口失败：{error}"))?;
-        start_usage_title_watcher(app);
-        Ok(false)
     }
 
-    #[tauri::command]
-    async fn usage_token_captured(
-        app: tauri::AppHandle,
-        token: String,
-        month: u32,
-        year: u32,
-    ) -> Result<AppConfig, String> {
-        let value = token.trim().to_string();
-        if value.is_empty() {
-            return Err("用量 Token 为空".to_string());
-        }
-        // 先验证再保存：拦截到的 token 可能是登录中途的临时 token，
-        // 只有能真正调用用量接口的才接受
-        verify_usage_token(&value, month, year).await?;
-        capture_usage_token(&app, value)
-    }
-
-    #[derive(Debug, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct UsageModelSummary {
-        key: String,
-        name: String,
-        total_tokens: u64,
-        request_count: u64,
-        cache_hit_tokens: u64,
-        cache_miss_tokens: u64,
-        response_tokens: u64,
-        cost: f64,
-    }
-
-    #[derive(Debug, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct UsageDaySummary {
-        date: String,
-        flash_tokens: u64,
-        flash_cache_hit: u64,
-        flash_cache_miss: u64,
-        flash_response: u64,
-        pro_tokens: u64,
-        pro_cache_hit: u64,
-        pro_cache_miss: u64,
-        pro_response: u64,
-        total_tokens: u64,
-        total_cost: f64,
-    }
-
-    #[derive(Debug, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct UsageResult {
-        models: Vec<UsageModelSummary>,
-        days: Vec<UsageDaySummary>,
+    fn summarize(
+        mut models: HashMap<String, Aggregate>,
+        days: BTreeMap<String, DayAggregate>,
         month_cost: f64,
-    }
+    ) -> UsageResult {
+        let mut sorted: Vec<(String, Aggregate)> = models.drain().collect();
+        sorted.sort_by(|a, b| (b.1.input + b.1.output).cmp(&(a.1.input + a.1.output)));
+        let top_names: Vec<String> = sorted.iter().take(2).map(|item| item.0.clone()).collect();
+        let model_summaries = sorted
+            .into_iter()
+            .take(2)
+            .enumerate()
+            .map(|(index, (name, item))| UsageModelSummary {
+                key: if index == 0 { "flash" } else { "pro" }.into(),
+                name,
+                total_tokens: item.input + item.output,
+                request_count: item.requests,
+                cache_hit_tokens: item.cached,
+                cache_miss_tokens: item.input.saturating_sub(item.cached),
+                response_tokens: item.output,
+                cost: item.cost,
+            })
+            .collect();
 
-    // 通过 DeepSeek 平台内部接口拉取用量与费用（需网页登录 token，非官方 API Key）。
-    #[tauri::command]
-    async fn fetch_usage(month: u32, year: u32) -> Result<UsageResult, String> {
-        let config = read_stored_config()?;
-        let token = config
-            .usage_token
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| "未配置用量 Token".to_string())?;
-
-        #[derive(Deserialize)]
-        struct Entry {
-            #[serde(rename = "type")]
-            kind: String,
-            amount: String,
-        }
-        #[derive(Deserialize)]
-        struct ModelUsage {
-            model: String,
-            usage: Vec<Entry>,
-        }
-        #[derive(Deserialize)]
-        struct DayUsage {
-            date: String,
-            data: Vec<ModelUsage>,
-        }
-        #[derive(Deserialize)]
-        struct AmountBiz {
-            total: Vec<ModelUsage>,
-            days: Vec<DayUsage>,
-        }
-        #[derive(Deserialize)]
-        struct AmountData {
-            biz_data: AmountBiz,
-        }
-        #[derive(Deserialize)]
-        struct AmountResp {
-            data: AmountData,
-        }
-        #[derive(Deserialize)]
-        struct CostBiz {
-            total: Vec<ModelUsage>,
-            days: Vec<DayUsage>,
-        }
-        #[derive(Deserialize)]
-        struct CostData {
-            biz_data: Vec<CostBiz>,
-        }
-        #[derive(Deserialize)]
-        struct CostResp {
-            data: CostData,
-        }
-
-        async fn get_json<T: serde::de::DeserializeOwned>(
-            client: &reqwest::Client,
-            url: &str,
-            token: &str,
-        ) -> Result<T, String> {
-            let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                      (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
-            let resp = client
-                .get(url)
-                .bearer_auth(token)
-                .header("x-app-version", "1.0.0")
-                .header("Accept", "*/*")
-                .header("User-Agent", ua)
-                .timeout(std::time::Duration::from_secs(15))
-                .send()
-                .await
-                .map_err(|error| format!("用量请求失败：{error}"))?;
-            match resp.status().as_u16() {
-                200 => {}
-                401 => return Err("用量 Token 无效或已过期，请重新获取".to_string()),
-                429 => return Err("请求过于频繁，请稍后再试".to_string()),
-                code => return Err(format!("用量接口错误：HTTP {code}")),
-            }
-            resp.json::<T>()
-                .await
-                .map_err(|error| format!("解析用量数据失败：{error}"))
-        }
-
-        fn token_breakdown(usage: &[Entry]) -> (u64, u64, u64, u64, u64) {
-            // 返回 (总 token, 请求数, 缓存命中, 缓存未命中, 输出 token)
-            let mut total = 0u64;
-            let mut request = 0u64;
-            let mut hit = 0u64;
-            let mut miss = 0u64;
-            let mut response = 0u64;
-            for entry in usage {
-                let value = entry.amount.parse::<f64>().unwrap_or(0.0).round() as u64;
-                match entry.kind.as_str() {
-                    "REQUEST" => request = value,
-                    "PROMPT_CACHE_HIT_TOKEN" => {
-                        hit = value;
-                        total += value;
-                    }
-                    "PROMPT_CACHE_MISS_TOKEN" => {
-                        miss = value;
-                        total += value;
-                    }
-                    "RESPONSE_TOKEN" => {
-                        response = value;
-                        total += value;
-                    }
-                    "PROMPT_TOKEN" => total += value,
-                    _ => {}
+        let today = Local::now().date_naive();
+        let mut summaries = Vec::new();
+        for offset in (-6i64)..=0 {
+            let date = (today + ChronoDuration::days(offset)).format("%Y-%m-%d").to_string();
+            let day = days.get(&date).cloned().unwrap_or_default();
+            let first = top_names
+                .first()
+                .and_then(|name| day.models.get(name))
+                .cloned()
+                .unwrap_or_default();
+            let second = top_names
+                .get(1)
+                .and_then(|name| day.models.get(name))
+                .cloned()
+                .unwrap_or_default();
+            let mut other = Aggregate::default();
+            for (name, item) in &day.models {
+                if !top_names.contains(name) {
+                    other.input += item.input;
+                    other.cached += item.cached;
+                    other.output += item.output;
                 }
             }
-            (total, request, hit, miss, response)
-        }
-
-        fn cost_sum(usage: &[Entry]) -> f64 {
-            usage
-                .iter()
-                .filter(|entry| entry.kind != "REQUEST")
-                .map(|entry| entry.amount.parse::<f64>().unwrap_or(0.0))
-                .sum()
-        }
-
-        let client = reqwest::Client::new();
-        let amount_url =
-            format!("https://platform.deepseek.com/api/v0/usage/amount?month={month}&year={year}");
-        let cost_url =
-            format!("https://platform.deepseek.com/api/v0/usage/cost?month={month}&year={year}");
-
-        let amount: AmountResp = get_json(&client, &amount_url, &token).await?;
-        let cost: CostResp = get_json(&client, &cost_url, &token).await?;
-
-        let cost_total = cost.data.biz_data.first();
-        let cost_for_model = |model: &str| -> f64 {
-            cost_total
-                .and_then(|item| item.total.iter().find(|m| m.model == model))
-                .map(|m| cost_sum(&m.usage))
-                .unwrap_or(0.0)
-        };
-
-        let mut models = Vec::new();
-        for model_usage in &amount.data.biz_data.total {
-            let label = match model_usage.model.as_str() {
-                "deepseek-v4-flash" => Some(("flash", "V4 Flash")),
-                "deepseek-v4-pro" => Some(("pro", "V4 Pro")),
-                _ => None,
-            };
-            if let Some((key, name)) = label {
-                let (total, request, hit, miss, response) = token_breakdown(&model_usage.usage);
-                models.push(UsageModelSummary {
-                    key: key.to_string(),
-                    name: name.to_string(),
-                    total_tokens: total,
-                    request_count: request,
-                    cache_hit_tokens: hit,
-                    cache_miss_tokens: miss,
-                    response_tokens: response,
-                    cost: cost_for_model(&model_usage.model),
-                });
-            }
-        }
-
-        let mut cost_by_date: std::collections::HashMap<String, f64> =
-            std::collections::HashMap::new();
-        if let Some(item) = cost_total {
-            for day in &item.days {
-                let day_cost: f64 = day.data.iter().map(|m| cost_sum(&m.usage)).sum();
-                cost_by_date.insert(day.date.clone(), day_cost);
-            }
-        }
-
-        let mut days = Vec::new();
-        for day in &amount.data.biz_data.days {
-            let mut flash = 0u64;
-            let mut flash_hit = 0u64;
-            let mut flash_miss = 0u64;
-            let mut flash_resp = 0u64;
-            let mut pro = 0u64;
-            let mut pro_hit = 0u64;
-            let mut pro_miss = 0u64;
-            let mut pro_resp = 0u64;
-            let mut total = 0u64;
-            for model_usage in &day.data {
-                let (tokens, _, hit, miss, response) = token_breakdown(&model_usage.usage);
-                total += tokens;
-                match model_usage.model.as_str() {
-                    "deepseek-v4-flash" => {
-                        flash += tokens;
-                        flash_hit += hit;
-                        flash_miss += miss;
-                        flash_resp += response;
-                    }
-                    "deepseek-v4-pro" => {
-                        pro += tokens;
-                        pro_hit += hit;
-                        pro_miss += miss;
-                        pro_resp += response;
-                    }
-                    _ => {}
-                }
-            }
-            days.push(UsageDaySummary {
-                date: day.date.clone(),
-                flash_tokens: flash,
-                flash_cache_hit: flash_hit,
-                flash_cache_miss: flash_miss,
-                flash_response: flash_resp,
-                pro_tokens: pro,
-                pro_cache_hit: pro_hit,
-                pro_cache_miss: pro_miss,
-                pro_response: pro_resp,
-                total_tokens: total,
-                total_cost: cost_by_date.get(&day.date).copied().unwrap_or(0.0),
+            summaries.push(UsageDaySummary {
+                date,
+                flash_tokens: first.input + first.output,
+                flash_cache_hit: first.cached,
+                flash_cache_miss: first.input.saturating_sub(first.cached),
+                flash_response: first.output,
+                pro_tokens: second.input + second.output,
+                pro_cache_hit: second.cached,
+                pro_cache_miss: second.input.saturating_sub(second.cached),
+                pro_response: second.output,
+                other_cache_hit: other.cached,
+                other_cache_miss: other.input.saturating_sub(other.cached),
+                other_response: other.output,
+                total_tokens: day.models.values().map(|item| item.input + item.output).sum(),
+                total_cost: day.cost,
             });
         }
-
-        let month_cost: f64 = cost_total
-            .map(|item| item.total.iter().map(|m| cost_sum(&m.usage)).sum())
-            .unwrap_or(0.0);
-
-        Ok(UsageResult {
-            models,
-            days,
+        UsageResult {
+            models: model_summaries,
+            days: summaries,
             month_cost,
-        })
+        }
+    }
+
+    async fn fetch_proxy_usage(provider: &Provider, token: &str) -> Result<UsageResult, String> {
+        let now = Local::now();
+        let month_start = Local
+            .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+            .single()
+            .ok_or("无法计算月份")?;
+        let week_start = Local
+            .from_local_datetime(&(now.date_naive() - ChronoDuration::days(6)).and_hms_opt(0, 0, 0).unwrap())
+            .single()
+            .unwrap_or(month_start);
+        let start = month_start.min(week_start).timestamp();
+        let end = now.timestamp() + 60;
+        let client = reqwest::Client::new();
+        let mut seen = HashSet::new();
+        let mut models: HashMap<String, Aggregate> = HashMap::new();
+        let mut days: BTreeMap<String, DayAggregate> = BTreeMap::new();
+        let mut month_cost = 0.0;
+
+        for page in 0..100u32 {
+            let url = format!(
+                "{}/api/log/self?p={page}&page={}&page_size=1000&type=0&start_timestamp={start}&end_timestamp={end}",
+                provider.base_url,
+                page + 1
+            );
+            let root = get_json(&client, &url, token, &provider.user_id).await?;
+            if root.get("success").and_then(Value::as_bool) == Some(false) {
+                return Err(text(root.get("message")));
+            }
+            let payload = root.get("data").unwrap_or(&root);
+            let total = number(payload.get("total")) as usize;
+            let items = payload.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut added = 0usize;
+            for (index, item) in items.iter().enumerate() {
+                let created_at = number(item.get("created_at")) as i64;
+                let mut id = text(item.get("id"));
+                if id.is_empty() {
+                    id = format!("{created_at}:{page}:{index}");
+                }
+                if !seen.insert(id) {
+                    continue;
+                }
+                added += 1;
+                let mut model = text(item.get("model_name"));
+                if model.is_empty() {
+                    model = text(item.get("model"));
+                }
+                let input = first_number(item, &["prompt_tokens", "input_tokens"]);
+                let output = first_number(item, &["completion_tokens", "output_tokens"]);
+                if model.is_empty() && input + output == 0 {
+                    continue;
+                }
+                if model.is_empty() {
+                    model = "未分组模型".into();
+                }
+                let cached = cached_tokens(item, 0).min(input);
+                let cost = number(item.get("quota")) / 500_000.0;
+                let aggregate = models.entry(model.clone()).or_default();
+                aggregate.input += input;
+                aggregate.cached += cached;
+                aggregate.output += output;
+                aggregate.requests += 1;
+                aggregate.cost += cost;
+
+                if let Some(created) = Local.timestamp_opt(created_at, 0).single() {
+                    let date = created.format("%Y-%m-%d").to_string();
+                    let day = days.entry(date).or_default();
+                    let item = day.models.entry(model).or_default();
+                    item.input += input;
+                    item.cached += cached;
+                    item.output += output;
+                    day.cost += cost;
+                    if created.year() == now.year() && created.month() == now.month() {
+                        month_cost += cost;
+                    }
+                }
+            }
+            if added == 0 || (total > 0 && seen.len() >= total) {
+                break;
+            }
+        }
+        Ok(summarize(models, days, month_cost))
+    }
+
+    async fn fetch_openai_usage(admin_key: &str) -> Result<UsageResult, String> {
+        let now = Local::now();
+        let month_start = Local
+            .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+            .single()
+            .ok_or("无法计算月份")?;
+        let week_start = Local
+            .from_local_datetime(&(now.date_naive() - ChronoDuration::days(6)).and_hms_opt(0, 0, 0).unwrap())
+            .single()
+            .unwrap_or(month_start);
+        let usage_start = month_start.min(week_start).timestamp();
+        let client = reqwest::Client::new();
+        let request = |url: String| {
+            client
+                .get(url)
+                .bearer_auth(admin_key)
+                .header("User-Agent", "TokenMonitor/3.0")
+                .timeout(Duration::from_secs(30))
+        };
+        let usage_response = request(format!(
+            "https://api.openai.com/v1/organization/usage/completions?start_time={usage_start}&bucket_width=1d&limit=40&group_by=model"
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("OpenAI Usage 请求失败：{error}"))?;
+        if !usage_response.status().is_success() {
+            return Err(format!("OpenAI Usage API：HTTP {}", usage_response.status().as_u16()));
+        }
+        let usage: Value = usage_response.json().await.map_err(|error| format!("OpenAI Usage 解析失败：{error}"))?;
+        let mut models: HashMap<String, Aggregate> = HashMap::new();
+        let mut days: BTreeMap<String, DayAggregate> = BTreeMap::new();
+        for bucket in usage.get("data").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let timestamp = number(bucket.get("start_time")) as i64;
+            let date = Local
+                .timestamp_opt(timestamp, 0)
+                .single()
+                .map(|value| value.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            for result in bucket.get("results").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let mut name = text(result.get("model"));
+                if name.is_empty() {
+                    name = "未分组模型".into();
+                }
+                let input = first_number(&result, &["input_tokens"]);
+                let cached = first_number(&result, &["input_cached_tokens", "cached_tokens"]).min(input);
+                let output = first_number(&result, &["output_tokens"]);
+                let requests = first_number(&result, &["num_model_requests"]);
+                let aggregate = models.entry(name.clone()).or_default();
+                aggregate.input += input;
+                aggregate.cached += cached;
+                aggregate.output += output;
+                aggregate.requests += requests;
+                if !date.is_empty() {
+                    let day = days.entry(date.clone()).or_default();
+                    let item = day.models.entry(name).or_default();
+                    item.input += input;
+                    item.cached += cached;
+                    item.output += output;
+                }
+            }
+        }
+
+        let costs_response = request(format!(
+            "https://api.openai.com/v1/organization/costs?start_time={}&bucket_width=1d&limit={}",
+            month_start.timestamp(),
+            now.day().max(1)
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("OpenAI Costs 请求失败：{error}"))?;
+        let mut month_cost = 0.0;
+        if costs_response.status().is_success() {
+            let costs: Value = costs_response.json().await.map_err(|error| format!("OpenAI Costs 解析失败：{error}"))?;
+            for bucket in costs.get("data").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let timestamp = number(bucket.get("start_time")) as i64;
+                let date = Local
+                    .timestamp_opt(timestamp, 0)
+                    .single()
+                    .map(|value| value.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default();
+                let cost: f64 = bucket
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|result| number(result.get("amount").and_then(|amount| amount.get("value"))))
+                    .sum();
+                month_cost += cost;
+                if !date.is_empty() {
+                    days.entry(date).or_default().cost += cost;
+                }
+            }
+        }
+        Ok(summarize(models, days, month_cost))
+    }
+
+    #[tauri::command]
+    async fn fetch_usage() -> Result<UsageResult, String> {
+        let config = read_stored_config()?;
+        let (provider, token) = active_provider(&config)?;
+        match fetch_proxy_usage(&provider, &token).await {
+            Ok(usage) => Ok(usage),
+            Err(proxy_error) => {
+                if config.admin_key_protected.is_empty() {
+                    return Err(proxy_error);
+                }
+                let admin_key = unprotect_secret(&config.admin_key_protected)?;
+                fetch_openai_usage(&admin_key)
+                    .await
+                    .map_err(|openai_error| format!("中转：{proxy_error}；OpenAI：{openai_error}"))
+            }
+        }
     }
 
     tauri::Builder::default()
-        // 单实例守卫：必须作为第一个注册的插件。
-        // 程序已运行时再次启动 exe，第二个进程不会新开窗口，
-        // 而是触发此回调把已有主窗口显示并聚焦，随后第二个进程自行退出。
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 show_main_window(&window);
             }
         }))
-        .manage(Arc::new(AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             hide_main_window,
             get_app_config,
-            save_api_key,
-            clear_api_key,
+            select_provider,
+            save_providers,
             save_refresh_interval,
             save_auto_refresh_enabled,
             save_autostart,
             fetch_balance,
-            save_usage_token,
-            clear_usage_token,
-            fetch_usage,
-            start_usage_sync,
-            usage_token_captured
+            fetch_usage
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {
@@ -932,13 +891,12 @@ pub fn run() {
                         .build(),
                 )?;
             }
-
-            let show_item = MenuItem::with_id(app, "show", "显示主面板", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "show", "显示 Token Monitor", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
-
-            let mut tray_builder = TrayIconBuilder::new()
-                .menu(&tray_menu)
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let mut tray = TrayIconBuilder::new()
+                .tooltip("Token Monitor")
+                .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => {
@@ -946,13 +904,10 @@ pub fn run() {
                             show_main_window(&window);
                         }
                     }
-                    "quit" => {
-                        app.exit(0);
-                    }
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    // 仅在左键“抬起”时切换；否则按下+抬起各触发一次，窗口会闪现后立即隐藏
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -961,8 +916,7 @@ pub fn run() {
                     {
                         let app = tray.app_handle();
                         if let Some(window) = app.get_webview_window("main") {
-                            let is_visible = window.is_visible().unwrap_or(false);
-                            if is_visible {
+                            if window.is_visible().unwrap_or(false) {
                                 let _ = window.hide();
                             } else {
                                 show_main_window(&window);
@@ -970,14 +924,12 @@ pub fn run() {
                         }
                     }
                 });
-
             if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+                tray = tray.icon(icon.clone());
             }
-
-            tray_builder.build(app)?;
+            tray.build(app)?;
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .expect("error while running Token Monitor");
 }

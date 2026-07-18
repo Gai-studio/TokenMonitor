@@ -3,6 +3,7 @@
 $vsDevCmd = Resolve-VsDevCmd
 
 $cmd = @"
+@echo off
 call "$vsDevCmd" -arch=x64 -host_arch=x64 >nul
 cd /d "$PWD\src-tauri"
 cargo check
@@ -10,4 +11,5 @@ cargo check
 
 $cmdFile = Join-Path $env:TEMP "deepseek-monitor-windows-cargo-check.cmd"
 Set-Content -LiteralPath $cmdFile -Value $cmd -Encoding ASCII
-cmd /c $cmdFile
+cmd /d /c $cmdFile
+exit $LASTEXITCODE

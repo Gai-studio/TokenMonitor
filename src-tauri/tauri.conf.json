@@ -1,22 +1,22 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "DeepSeekMonitorWindows",
-  "version": "1.1.0",
-  "identifier": "com.deepseek.monitor.windows",
+  "productName": "TokenMonitor",
+  "version": "3.0.0",
+  "identifier": "com.token.monitor.windows",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://127.0.0.1:5180",
     "beforeDevCommand": "powershell -ExecutionPolicy Bypass -File scripts/dev.ps1",
-    "beforeBuildCommand": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1"
+    "beforeBuildCommand": ""
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
-        "title": "DeepSeek Monitor Windows",
-        "width": 356,
-        "height": 600,
+        "title": "Token Monitor",
+        "width": 380,
+        "height": 642,
         "resizable": false,
         "fullscreen": false,
         "decorations": false,
@@ -32,6 +32,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "shortDescription": "Glass-style relay token and balance monitor",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -41,7 +42,8 @@
     ],
     "windows": {
       "nsis": {
-        "installerIcon": "icons/icon.ico"
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "windows/hooks.nsh"
       }
     },
     "android": {
